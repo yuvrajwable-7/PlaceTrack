@@ -52,11 +52,11 @@ after(async () => {
   if (directory) await rm(directory, { recursive: true, maxRetries: 3 });
 });
 
-async function request(path, status, body, token) {
+async function request(path, status, body, token, method) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = 'Bearer ' + token;
   const response = await fetch(base + path, {
-    method: body === undefined ? 'GET' : 'POST',
+    method: method || (body === undefined ? 'GET' : 'POST'),
     headers,
     body: typeof body === 'string' ? body : JSON.stringify(body),
   });
@@ -130,4 +130,85 @@ test('profile rejects missing, malformed, expired and wrongly signed tokens', as
     jwt.sign({ sub }, randomBytes(32), { expiresIn: 60 })]) {
     await request('auth/profile', 401, undefined, token);
   }
+});
+
+// Exercise the protected routes in the same temporary database as the auth tests.
+const job = { company: 'Example', position: 'Developer' };
+
+test('all five application routes require authentication', async () => {
+  const path = 'applications/' + new mongoose.Types.ObjectId();
+  await request('applications', 401, job);
+  await request('applications', 401);
+  await request(path, 401);
+  await request(path, 401, job, undefined, 'PUT');
+  await request(path, 401, undefined, undefined, 'DELETE');
+});
+
+test('owner can create, list, read, update and delete an application', async () => {
+  const { token, user } = await request('auth/login', 200, credentials);
+  const body = {
+    ...job, appliedAt: '2028-02-29', deadline: '2028-03-12',
+    applicationLink: 'https://example.test/jobs/1',
+  };
+  const { application } = await request('applications', 201, body, token);
+  assert.equal(application.userId, user.id);
+  assert.equal(application.status, 'Applied');
+  const path = 'applications/' + application._id;
+  const list = await request('applications', 200, undefined, token);
+  assert.deepEqual(list.applications, [application]);
+  const changes = {
+    status: 'Interview', notes: 'Round one', assessmentDate: null,
+    interviewDate: '2028-03-10T09:00:00.000Z',
+  };
+  const updated = await request(path, 200, changes, token, 'PUT');
+  assert.equal(updated.application.company, job.company);
+  assert.equal(updated.application.status, changes.status);
+  assert.equal(updated.application.interviewDate, changes.interviewDate);
+  assert.deepEqual(await request(path, 200, undefined, token), updated);
+  await request(path, 200, undefined, token, 'DELETE');
+  await request(path, 404, undefined, token);
+  assert.deepEqual(await request('applications', 200, undefined, token), { applications: [] });
+});
+
+test('invalid IDs, fields, dates, links and ownership changes are rejected', async () => {
+  const { token, user } = await request('auth/login', 200, credentials);
+  const invalid = 'applications/bad-id';
+  await request(invalid, 400, undefined, token);
+  await request(invalid, 400, job, token, 'PUT');
+  await request(invalid, 400, undefined, token, 'DELETE');
+  await request('applications', 400, { company: job.company }, token);
+  await request('applications', 400, { position: job.position }, token);
+  const created = await request('applications', 201, job, token);
+  const path = 'applications/' + created.application._id;
+  await request(path, 400, {}, token, 'PUT');
+  for (const fields of [
+    { company: ' ' }, { position: 42 }, { status: 'Unknown' }, { notes: {} },
+    { appliedAt: '2027-02-29' }, { deadline: 'bad' }, { interviewDate: false },
+    { assessmentDate: '2027-13-01' }, { applicationLink: 'ftp://example.test' },
+    { applicationLink: 'bad' }, { userId: user.id }, { _id: user.id }, { $set: job },
+  ]) {
+    await request('applications', 400, { ...job, ...fields }, token);
+    await request(path, 400, fields, token, 'PUT');
+  }
+  assert.deepEqual(await request(path, 200, undefined, token), created);
+  await request(path, 200, undefined, token, 'DELETE');
+});
+
+test('a second user cannot list, read, change or delete the first user’s application', async () => {
+  const first = await request('auth/login', 200, credentials);
+  const other = { ...credentials, email: 'second@example.test' };
+  await request('auth/register', 201, { ...other, name: 'Second' });
+  const second = await request('auth/login', 200, other);
+  const created = await request('applications', 201, job, first.token);
+  const own = await request('applications', 201, job, second.token);
+  const path = 'applications/' + created.application._id;
+  const list = await request('applications', 200, undefined, second.token);
+  assert.deepEqual(list.applications, [own.application]);
+  await request(path, 404, undefined, second.token);
+  await request(path, 404, { status: 'Rejected' }, second.token, 'PUT');
+  await request(path, 404, undefined, second.token, 'DELETE');
+  await request(path, 400, { userId: second.user.id }, first.token, 'PUT');
+  assert.deepEqual(await request(path, 200, undefined, first.token), created);
+  await request(path, 200, undefined, first.token, 'DELETE');
+  await request('applications/' + own.application._id, 200, undefined, second.token, 'DELETE');
 });
