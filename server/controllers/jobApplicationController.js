@@ -2,6 +2,7 @@ const JobApplication = require('../models/JobApplication');
 
 const dateFields = ['appliedAt', 'deadline', 'assessmentDate', 'interviewDate'];
 const allowedFields = ['company', 'position', 'status', 'applicationLink', 'notes', ...dateFields];
+const statuses = JobApplication.schema.path('status').enumValues;
 
 function isValidDate(value) {
   // Accept YYYY-MM-DD with an optional ISO time.
@@ -39,8 +40,62 @@ async function createApplication(req, res) {
 }
 
 async function listApplications(req, res) {
-  const applications = await JobApplication.find({ userId: req.user._id });
+  const query = req.query;
+  for (const key of Object.keys(query)) {
+    if (!['search', 'status', 'sort'].includes(key) || typeof query[key] !== 'string') {
+      return res.status(400).json({ error: 'Use search, status and sort at most once each.' });
+    }
+  }
+
+  const { search, status, sort = 'newest' } = query;
+  if (!['newest', 'deadline'].includes(sort)) {
+    return res.status(400).json({ error: 'Sort must be newest or deadline.' });
+  }
+  const filter = { userId: req.user._id };
+  if (status !== undefined) {
+    if (!statuses.includes(status)) return res.status(400).json({ error: 'Invalid status.' });
+    filter.status = status;
+  }
+  if (search !== undefined) {
+    if (!search.trim() || search.length > 100 || search.includes('\0')) {
+      return res.status(400).json({ error: 'Enter a search term of 1 to 100 characters.' });
+    }
+    // Treat punctuation such as the plus signs in C++ as literal text.
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(escaped, 'i');
+    filter.$or = [{ company: pattern }, { position: pattern }];
+  }
+
+  const applications = await JobApplication.find(filter).sort({ createdAt: -1, _id: -1 });
+  if (sort === 'deadline') {
+    // Keep past and missing deadlines at the end in newest-first order.
+    const now = new Date();
+    applications.sort((a, b) => {
+      const first = a.deadline >= now ? a.deadline.getTime() : Infinity;
+      const second = b.deadline >= now ? b.deadline.getTime() : Infinity;
+      return first === second ? 0 : first - second;
+    });
+  }
   res.json({ applications });
+}
+
+async function getStats(req, res) {
+  const applications = await JobApplication.find({ userId: req.user._id })
+    .select('status deadline').lean();
+  const now = new Date();
+  const weekEnd = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const stats = {
+    total: applications.length,
+    applied: 0, assessment: 0, interview: 0, selected: 0, rejected: 0,
+    upcomingDeadlines: 0,
+  };
+  for (const application of applications) {
+    stats[application.status.toLowerCase()]++;
+    if (application.deadline >= now && application.deadline <= weekEnd) {
+      stats.upcomingDeadlines++;
+    }
+  }
+  res.json({ stats });
 }
 
 async function getApplication(req, res) {
@@ -71,5 +126,5 @@ async function deleteApplication(req, res) {
 }
 
 module.exports = {
-  createApplication, listApplications, getApplication, updateApplication, deleteApplication,
+  createApplication, listApplications, getStats, getApplication, updateApplication, deleteApplication,
 };

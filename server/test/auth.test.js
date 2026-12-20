@@ -212,3 +212,94 @@ test('a second user cannot list, read, change or delete the first user’s appli
   await request(path, 200, undefined, first.token, 'DELETE');
   await request('applications/' + own.application._id, 200, undefined, second.token, 'DELETE');
 });
+
+test('application search, sorting and dashboard', async (t) => {
+  async function registerUser(email) {
+    const login = { ...credentials, email };
+    await request('auth/register', 201, { ...login, name: 'Student' });
+    const { token } = await request('auth/login', 200, login);
+    return token;
+  }
+
+  const owner = await registerUser('owner@example.test');
+  const other = await registerUser('other@example.test');
+  const statsPath = 'applications/stats';
+  const now = Date.now();
+  function inHours(hours) {
+    return new Date(now + hours * 3600000).toISOString();
+  }
+
+  await t.test('stats require authentication and start at zero', async () => {
+    await request(statsPath, 401);
+    const { stats } = await request(statsPath, 200, undefined, owner);
+    assert.deepEqual(stats, {
+      total: 0, applied: 0, assessment: 0, interview: 0, selected: 0, rejected: 0,
+      upcomingDeadlines: 0,
+    });
+  });
+
+  const jobs = [
+    { company: 'North Labs', position: 'C++ Engineer', deadline: inHours(167) },
+    { company: 'West', position: 'North Analyst', status: 'Interview', deadline: inHours(4) },
+    { company: 'East', status: 'Assessment', deadline: inHours(169) },
+    { company: 'South', status: 'Rejected', deadline: inHours(-1) },
+    { company: 'Central', status: 'Selected' },
+    { company: 'West Labs', deadline: null },
+  ];
+  for (const fields of jobs) {
+    await request('applications', 201, { ...job, ...fields }, owner);
+  }
+  await request('applications', 201, { ...job, company: 'North Private', deadline: inHours(1) }, other);
+
+  async function companies(query, token = owner) {
+    const { applications } = await request('applications?' + query, 200, undefined, token);
+    return applications.map(application => application.company);
+  }
+
+  await t.test('search matches company or position ignoring case and treats punctuation literally', async () => {
+    assert.deepEqual(await companies('search=nOrTh'), ['West', 'North Labs']);
+    assert.deepEqual(await companies('search=C%2B%2B'), ['North Labs']);
+    assert.deepEqual(await companies('search=.*'), []);
+    assert.deepEqual(await companies('search=%5B'), []);
+  });
+
+  await t.test('status works alone and together with search and sort', async () => {
+    assert.deepEqual(await companies('status=Applied'), ['West Labs', 'North Labs']);
+    assert.deepEqual(await companies('search=north&status=Interview'), ['West']);
+    assert.deepEqual(await companies('search=labs&status=Applied&sort=deadline'), ['North Labs', 'West Labs']);
+    assert.deepEqual(await companies('search=north&status=Selected'), []);
+  });
+
+  await t.test('newest and nearest upcoming deadline orders retain every record', async () => {
+    const newest = jobs.map(item => item.company).reverse();
+    assert.deepEqual(await companies(''), newest);
+    assert.deepEqual(await companies('sort=newest'), newest);
+    assert.deepEqual(await companies('sort=deadline'),
+      ['West', 'North Labs', 'East', 'West Labs', 'Central', 'South']);
+  });
+
+  await t.test('invalid, repeated and unsupported query parameters return 400', async () => {
+    for (const query of [
+      'search=', 'search=%20', 'search=%00', 'search=' + 'a'.repeat(101),
+      'status=Unknown', 'sort=oldest', 'userId=other', 'status[$ne]=Applied',
+      'search=a&search=b', 'status=Applied&status=Selected', 'sort=newest&sort=deadline',
+    ]) {
+      await request('applications?' + query, 400, undefined, owner);
+    }
+  });
+
+  await t.test('search and seven-day statistics stay separate for both users', async () => {
+    assert.deepEqual(await companies('search=north&status=Applied', other), ['North Private']);
+    assert.deepEqual(await companies('search=north&status=Applied'), ['North Labs']);
+    const first = await request(statsPath, 200, undefined, owner);
+    const second = await request(statsPath, 200, undefined, other);
+    assert.deepEqual(first.stats, {
+      total: 6, applied: 2, assessment: 1, interview: 1, selected: 1, rejected: 1,
+      upcomingDeadlines: 2,
+    });
+    assert.deepEqual(second.stats, {
+      total: 1, applied: 1, assessment: 0, interview: 0, selected: 0, rejected: 0,
+      upcomingDeadlines: 1,
+    });
+  });
+});
