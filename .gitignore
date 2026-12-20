@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.*
+!.env.example
+
+test_auth.sh
+run_auth_tests.js
+run_auth_tests2.js
