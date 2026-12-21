@@ -236,4 +236,6 @@ For the walkthrough, register, log in, add an application, update its status, de
 
 ## CodeZero AI assistance
 
-**Pending — complete the [CodeZero activity record](docs/codezero/README.md)** using the original session history. Include the tasks actually performed, the suggestions used and how the work was checked. Attribute only verified CodeZero activity to that tool.
+CodeZero completed four activities covering project planning, database model review, CRUD security and React frontend review. A fifth activity, authentication API testing, was partially completed when the daily request limit interrupted the session. Codex subsequently verified all seven authentication test groups.
+
+The [CodeZero activity record](docs/codezero/README.md) explains which suggestions we accepted or rejected and distinguishes CodeZero's assistance from Codex's implementation and verification.
